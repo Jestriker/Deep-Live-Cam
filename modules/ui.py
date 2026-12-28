@@ -310,6 +310,9 @@ def save_switch_states():
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
         "forehead_height": modules.globals.forehead_height,
+        "preferred_camera_name": modules.globals.preferred_camera_name,
+        "opacity": modules.globals.opacity,
+        "sharpness": modules.globals.sharpness,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
     }
@@ -337,6 +340,16 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", False)
         modules.globals.live_async_swap = state.get("live_async_swap", False)
+        camera_name = state.get("preferred_camera_name", "")
+        modules.globals.preferred_camera_name = camera_name if isinstance(camera_name, str) else ""
+        opacity = state.get("opacity", 1.0)
+        modules.globals.opacity = (
+            float(opacity) if type(opacity) in (int, float) and 0 <= opacity <= 1 else 1.0
+        )
+        sharpness = state.get("sharpness", 0.0)
+        modules.globals.sharpness = (
+            float(sharpness) if type(sharpness) in (int, float) and 0 <= sharpness <= 5 else 0.0
+        )
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
         modules.globals.mouth_mask_size = 0.0
@@ -654,12 +667,14 @@ class MainWindow(QMainWindow):
             "Blend between original and swapped face (0% = original, 100% = fully swapped)",
         )
         self.s_transparency.valueChanged.connect(self._style_opacity)
+        self.s_transparency.valueChanged.connect(lambda _value: save_switch_states())
         self._style_opacity(self.s_transparency.value())
         self.s_sharpness = self._add_slider(
             layout, "Sharpness", 50, round(modules.globals.sharpness * 10),
             lambda n: self._on_sharpness_change(n / 10), "Sharpen the enhanced face output",
             display=lambda n: f"{n / 10:.1f}",
         )
+        self.s_sharpness.valueChanged.connect(lambda _value: save_switch_states())
         return card
 
     def _style_opacity(self, percent: int) -> None:
@@ -763,6 +778,7 @@ class MainWindow(QMainWindow):
         self.cb_camera = _ComboBox()
         self.cb_camera.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.cb_camera.setToolTip(_("Select which camera to use for live mode"))
+        self.cb_camera.currentTextChanged.connect(self._on_camera_change)
         grid.addWidget(self.cb_camera, 0, 0, 1, 4)
 
         self.btn_refresh = QPushButton("⟳")
@@ -848,11 +864,25 @@ class MainWindow(QMainWindow):
     def _refresh_cameras(self) -> None:
         previous = self.cb_camera.currentText()
         self._camera_indices, names = get_available_cameras()
-        self.cb_camera.clear()
-        self.cb_camera.addItems(names if self._camera_indices else [_("No cameras found")])
-        self.cb_camera.setCurrentText(previous)
+        blocked = self.cb_camera.blockSignals(True)
+        try:
+            self.cb_camera.clear()
+            self.cb_camera.addItems(names if self._camera_indices else [_("No cameras found")])
+            preferred = modules.globals.preferred_camera_name or previous
+            index = self.cb_camera.findText(preferred)
+            if index < 0:
+                index = self.cb_camera.findText(previous)
+            if index >= 0:
+                self.cb_camera.setCurrentIndex(index)
+        finally:
+            self.cb_camera.blockSignals(blocked)
         self.cb_camera.setEnabled(bool(self._camera_indices))
         self.btn_live.setEnabled(bool(self._camera_indices))
+
+    def _on_camera_change(self, name: str) -> None:
+        if 0 <= self.cb_camera.currentIndex() < len(self._camera_indices):
+            modules.globals.preferred_camera_name = name
+            save_switch_states()
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):

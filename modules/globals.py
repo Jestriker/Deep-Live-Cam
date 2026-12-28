@@ -42,6 +42,7 @@ video_quality: int | None = None # Typically a CRF value or bitrate
 live_mirror: bool = False
 live_resizable: bool = True
 camera_input_combobox: Any | None = None # Placeholder for UI element if needed
+preferred_camera_name: str = ""
 webcam_preview_running: bool = False
 show_fps: bool = False
 live_async_swap: bool = False    # Run the swap model off the live loop (see AsyncLiveSwapper)

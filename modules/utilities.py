@@ -2,9 +2,11 @@ import glob
 import mimetypes
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
+import threading
 import urllib
-from pathlib import Path
 from typing import List, Any
 from tqdm import tqdm
 
@@ -12,7 +14,8 @@ import modules.globals
 from modules.model_downloader import _ssl_context
 
 TEMP_FILE = "temp.mp4"
-TEMP_DIRECTORY = "temp"
+_TEMP_DIRECTORIES = {}
+_TEMP_DIRECTORIES_LOCK = threading.Lock()
 
 
 def run_ffmpeg(args: List[str]) -> bool:
@@ -412,9 +415,14 @@ def get_temp_frame_paths(target_path: str) -> List[str]:
 
 
 def get_temp_directory_path(target_path: str) -> str:
-    target_name, _ = os.path.splitext(os.path.basename(target_path))
-    target_directory_path = os.path.dirname(target_path)
-    return os.path.join(target_directory_path, TEMP_DIRECTORY, target_name)
+    key = os.path.normcase(os.path.abspath(target_path))
+    with _TEMP_DIRECTORIES_LOCK:
+        if key not in _TEMP_DIRECTORIES:
+            directory = os.path.realpath(os.path.dirname(key))
+            path = tempfile.mkdtemp(prefix=".deep-live-cam-", dir=directory)
+            identity = os.stat(path, follow_symlinks=False)
+            _TEMP_DIRECTORIES[key] = (path, identity.st_dev, identity.st_ino)
+        return _TEMP_DIRECTORIES[key][0]
 
 
 def get_temp_output_path(target_path: str) -> str:
@@ -434,8 +442,7 @@ def normalize_output_path(source_path: str, target_path: str, output_path: str) 
 
 
 def create_temp(target_path: str) -> None:
-    temp_directory_path = get_temp_directory_path(target_path)
-    Path(temp_directory_path).mkdir(parents=True, exist_ok=True)
+    get_temp_directory_path(target_path)
 
 
 def move_temp(target_path: str, output_path: str) -> None:
@@ -446,13 +453,66 @@ def move_temp(target_path: str, output_path: str) -> None:
         shutil.move(temp_output_path, output_path)
 
 
+def _remove_windows_temp(path: str, device: int, inode: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    # GENERIC_READ; share reads/writes but deny deletion and renaming.
+    # BACKUP_SEMANTICS opens directories; OPEN_REPARSE_POINT does not follow links.
+    handle = create(path, 0x80000000, 0x3, None, 3, 0x02200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    try:
+        identity = os.fstat(descriptor)
+        if ((identity.st_dev, identity.st_ino) != (device, inode)
+                or os.path.normcase(os.path.realpath(path)) != os.path.normcase(path)):
+            return
+        with os.scandir(path) as entries:
+            for entry in entries:
+                info = os.stat(entry.path, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    if info.st_file_attributes & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                        os.rmdir(entry.path)
+                    else:
+                        _remove_windows_temp(entry.path, info.st_dev, info.st_ino)
+                else:
+                    os.unlink(entry.path)
+    finally:
+        os.close(descriptor)
+    # After releasing the pin, only remove an empty root; never recurse again.
+    os.rmdir(path)
+
+
 def clean_temp(target_path: str) -> None:
-    temp_directory_path = get_temp_directory_path(target_path)
-    parent_directory_path = os.path.dirname(temp_directory_path)
-    if not modules.globals.keep_frames and os.path.isdir(temp_directory_path):
-        shutil.rmtree(temp_directory_path)
-    if os.path.exists(parent_directory_path) and not os.listdir(parent_directory_path):
-        os.rmdir(parent_directory_path)
+    key = os.path.normcase(os.path.abspath(target_path))
+    with _TEMP_DIRECTORIES_LOCK:
+        if modules.globals.keep_frames or key not in _TEMP_DIRECTORIES:
+            return
+        path, device, inode = _TEMP_DIRECTORIES[key]
+        try:
+            identity = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            del _TEMP_DIRECTORIES[key]
+            return
+        # Do not adopt a replacement directory, symlink, or Windows junction.
+        if ((identity.st_dev, identity.st_ino) == (device, inode)
+                and os.path.normcase(os.path.realpath(path)) == os.path.normcase(path)):
+            if os.name == "nt":
+                _remove_windows_temp(path, device, inode)
+            else:
+                shutil.rmtree(path)
+        del _TEMP_DIRECTORIES[key]
 
 
 def has_image_extension(image_path: str) -> bool:
