@@ -1,6 +1,7 @@
 name: python-compile
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
